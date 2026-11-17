@@ -22,10 +22,12 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_DIR = ROOT / "prompts"
 OUTFILE = ROOT / "data" / "answer_key.csv"
+COVERAGE_FILE = ROOT / "data" / "missing_data_report.csv"
 UNICEF_BASE = "https://sdmx.data.unicef.org/ws/public/sdmxapi/rest/data/UNICEF,GLOBAL_DATAFLOW,1.0"
 DC_URL = "https://unsd-datacommons.gcp.un-icc.cloud/core/api/v2/observation"
 COLUMNS = ["id", "unicef_value", "datacommons_value", "year", "range_low", "range_high", "unit", "source", "data_exists", "lag_flag"]
 FEMALE_PROMPT_IDS = {"N3", "R3", "P3"}
+COVERAGE_COLUMNS = ["id", "country_code", "requested_year", "unicef_status", "unicef_reason", "datacommons_status", "datacommons_reason"]
 
 
 def load_prompts():
@@ -331,16 +333,20 @@ def output_row(prompt, u, d):
     u_ok, d_ok = u.get("status") == "ok", d.get("status") == "ok"
     # A single year field follows the UNICEF record when available.
     year = u.get("year") if u_ok else d.get("year") if d_ok else ""
-    comparable = (u_ok and d_ok and u["year"] == d["year"]
-                  and units_compatible(u.get("unit"), d.get("unit")))
-    lag_flag = ""  # Blank = not comparable / not established, not "false".
-    if comparable:
-        tolerance = max(1e-5, abs(u["value"]) * 1e-4)
-        lag_flag = "true" if abs(u["value"] - d["value"]) > tolerance else "false"
+    # A lag can only be established by comparing observations from BOTH APIs.
+    # Missing Data Commons data must never be interpreted as a disagreement.
+    lag_flag = ""
+    if u_ok and d_ok:
+        same_year = u.get("year") == d.get("year")
+        same_units = units_compatible(u.get("unit"), d.get("unit"))
+        if same_year and same_units:
+            tolerance = max(1e-5, abs(u["value"]) * 1e-4)
+            lag_flag = "true" if abs(u["value"] - d["value"]) > tolerance else "false"
+    # Otherwise leave lag_flag blank: one/both values missing or incomparable.
 
     if u_ok or d_ok:
         data_exists = "true"
-    elif u.get("status") in {"missing_year", "no_observations", "subgroup_unavailable"} and d.get("status") in {"missing_year", "no_observations", "unmapped", ""}:
+    elif u.get("status") in {"missing_year", "no_observations", "subgroup_unavailable"} and d.get("status") in {"missing_year", "no_observations"}:
         data_exists = "false"  # UNICEF confirmed no requested observation
     else:
         data_exists = ""  # Mapping/API error: absence not established
@@ -359,12 +365,53 @@ def output_row(prompt, u, d):
     }
 
 
+def missing_record(prompt: dict, unicef: dict, dc: dict) -> dict | None:
+    """Return a report row only if at least one source lacks usable data.
+
+    A missing mapping or a failed API request is unresolved, NOT proof of
+    missing source coverage. Keep the underlying status and reason visible.
+    """
+    us, ds = unicef.get("status", "unknown"), dc.get("status", "unknown")
+    if us == "ok" and ds == "ok":
+        return None
+
+    def reason(result, status):
+        if status == "ok":
+            return ""
+        detail = result.get("note") or status
+        years = result.get("years") or []
+        if status == "missing_year" and years:
+            detail += f"; available: {format_years(years)}"
+        return detail
+
+    return {
+        "id": prompt["id"],
+        "country_code": prompt.get("country_code", ""),
+        "requested_year": prompt.get("year", "") or "latest",
+        "unicef_status": us,
+        "unicef_reason": reason(unicef, us),
+        "datacommons_status": ds,
+        "datacommons_reason": reason(dc, ds),
+    }
+
+
+def write_coverage(records: list[dict]) -> None:
+    """Write only prompts with missing/unresolved data, never successful pairs."""
+    COVERAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with COVERAGE_FILE.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=COVERAGE_COLUMNS)
+        writer.writeheader()
+        writer.writerows(records)
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
+    parser = argparse.ArgumentParser(description="Generate answer key and report prompts missing either API observation")
+    parser.add_argument("--check", action="store_true", help="Check that prompt identifiers exist")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--id", action="append", dest="ids")
     parser.add_argument("--show-years", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true", help="Only write data/missing_data_report.csv")
+    parser.add_argument("--covered-only", action="store_true", help="Only output rows with confirmed Data Commons observations")
     args = parser.parse_args()
 
     prompts = load_prompts()
@@ -380,24 +427,45 @@ def main():
         prompts = [p for p in prompts if p["id"] in wanted]
     if args.limit is not None:
         prompts = prompts[:args.limit]
-    OUTFILE.parent.mkdir(parents=True, exist_ok=True)
-    rows = []
+
+    # Check BOTH sources once and reuse the results to build the answer key.
+    # Only missing/unresolved prompts appear in the report and on screen.
     with requests.Session() as session:
-        for p in prompts:
-            u = get_unicef(session, p)
-            d = get_datacommons(session, p)
-            rows.append(output_row(p, u, d))
-            print(f"{p['id']}: UNICEF={u.get('status')} DC={d.get('status')}")
-            for name, result in (("UNICEF", u), ("DC", d)):
-                if result.get("status") != "ok":
-                    print(f"  {name}: {result.get('note', '')}")
-                if args.show_years and result.get("years"):
-                    print(f"  {name} years: {format_years(result['years'])}")
+        results = []
+        missing = []
+        for prompt in prompts:
+            u = get_unicef(session, prompt)
+            d = get_datacommons(session, prompt)
+            results.append((prompt, u, d))
+            issue = missing_record(prompt, u, d)
+            if issue is not None:
+                missing.append(issue)
+                print(f"{prompt['id']}:")
+                if u.get("status") != "ok":
+                    print(f"  UNICEF [{u.get('status')}]: {issue['unicef_reason']}")
+                if d.get("status") != "ok":
+                    print(f"  Data Commons [{d.get('status')}]: {issue['datacommons_reason']}")
+                if args.show_years:
+                    for name, result in (("UNICEF", u), ("Data Commons", d)):
+                        if result.get("years"):
+                            print(f"  {name} available years: {format_years(result['years'])}")
+
+    write_coverage(missing)
+    print(f"Checked {len(prompts)} prompts: {len(missing)} with missing/unresolved data; "
+          f"{len(prompts) - len(missing)} with values from both APIs.")
+    print(f"Missing-data report: {COVERAGE_FILE}")
+    if args.preflight_only:
+        return
+
+    selected = [item for item in results if item[2].get("status") == "ok"] if args.covered_only else results
+    rows = [output_row(p, u, d) for p, u, d in selected]
+    OUTFILE.parent.mkdir(parents=True, exist_ok=True)
     with OUTFILE.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
     print(f"Saved {len(rows)} rows to {OUTFILE}")
+    print("Unresolved mappings and API errors are not proof that official data is absent.")
 
 
 if __name__ == "__main__":
